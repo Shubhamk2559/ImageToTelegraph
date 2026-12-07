@@ -1,0 +1,9 @@
+config.json
+config.tmp
+.env
+.env.*
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.log
