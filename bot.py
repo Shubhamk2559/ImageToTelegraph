@@ -4,7 +4,7 @@ Image -> ImgBB -> Telegraph bot  (button-only UI)
 
 Flow:
   New Page -> send images (each with its own link in the caption)
-  -> images are uploaded to ImgBB while you send (multi-key rotation)
+  -> images are uploaded to ImgBB while you send
   -> Build Page -> Telegraph article:  image, its link, image, its link ...
 
 First run asks for BOT TOKEN and OWNER ID in the terminal and saves them
@@ -164,7 +164,7 @@ HELP_TEXT = (
     "• Each image gets <b>only its own link</b> right below it.\n"
     "• An image without a link in the caption is skipped.\n"
     "• Send as <b>File</b> (not compressed) to keep full quality.\n"
-    "• Add several API keys: uploads rotate between them to avoid limits."
+    "• The first configured API key is used; service restrictions are respected."
 )
 
 
@@ -174,8 +174,7 @@ def keys_text():
         if keys else "<i>No keys added yet.</i>"
     return (
         f"🔑 {fancy('IMGBB API KEYS')}\n{LINE}\n{body}\n{LINE}\n"
-        "<i>Uploads rotate across all keys. If one key is rate-limited, "
-        "the next one is used automatically.</i>"
+        " <i>The first configured key is used. Uploads stop if access is forbidden.</i>"
     )
 
 
@@ -272,60 +271,49 @@ async def _panel_job():
 
 
 # --------------------------------------------------------------------------- #
-#  ImgBB upload (multi-key rotation)
+#  ImgBB upload
 # --------------------------------------------------------------------------- #
-_rr = 0
-COOL = {}  # key -> unix time until which the key is "resting"
-
-
-def pick_key():
-    global _rr
-    keys = CFG["imgbb_keys"]
-    if not keys:
-        return None
-    now = time.time()
-    for _ in range(len(keys)):
-        k = keys[_rr % len(keys)]
-        _rr += 1
-        if COOL.get(k, 0) <= now:
-            return k
-    return min(keys, key=lambda k: COOL.get(k, 0))  # all resting: soonest to free
+UPLOAD_BLOCKED = False
+UPLOAD_LOCK = asyncio.Lock()
 
 
 async def imgbb_upload(data, name):
-    n = len(CFG["imgbb_keys"])
-    if not n:
-        raise RuntimeError("No ImgBB API key added")
-    last = "unknown error"
-    for attempt in range(max(4, n * 2)):
-        key = pick_key()
-        if key is None:
+    global UPLOAD_BLOCKED
+    async with UPLOAD_LOCK:
+        if UPLOAD_BLOCKED:
+            raise RuntimeError("ImgBB access forbidden (103). Contact ImgBB support.")
+        keys = CFG["imgbb_keys"]
+        if not keys:
             raise RuntimeError("No ImgBB API key added")
-        wait = COOL.get(key, 0) - time.time()
-        if wait > 0:
-            await asyncio.sleep(min(wait, 5))
+        key = keys[0]
         try:
             r = await HTTP.post(IMGBB_URL, data={"key": key},
                                 files={"image": (name, data)}, timeout=90)
-            try:
-                js = r.json()
-            except ValueError:
-                js = {}
-            if r.status_code == 200 and js.get("success"):
-                return js["data"]["url"]  # direct image link
-            err = js.get("error")
-            last = (err.get("message") if isinstance(err, dict) else None) or f"HTTP {r.status_code}"
-            if r.status_code == 429:
-                COOL[key] = time.time() + 60
-            elif "key" in last.lower():
-                COOL[key] = time.time() + 600
-            else:
-                COOL[key] = time.time() + 10
         except httpx.HTTPError as e:
-            last = f"network error ({e.__class__.__name__})"
-            COOL[key] = time.time() + 5
-        await asyncio.sleep(0.4 * (attempt + 1))
-    raise RuntimeError(last)
+            log.warning("ImgBB connection error: %s", type(e).__name__)
+            raise RuntimeError("ImgBB network error; retry later") from None
+        try:
+            js = r.json()
+        except ValueError:
+            js = {}
+        if not isinstance(js, dict):
+            js = {}
+        if r.status_code == 200 and js.get("success"):
+            return js["data"]["url"]
+        err = js.get("error")
+        code = err.get("code") if isinstance(err, dict) else None
+        msg = str(err.get("message") or "") if isinstance(err, dict) else ""
+        for secret in keys:
+            if secret:
+                msg = msg.replace(secret, "[redacted]")
+        if str(code) == "103" or r.status_code in (401, 403) or "forbidden" in msg.lower():
+            UPLOAD_BLOCKED = True
+            log.warning("ImgBB access forbidden (HTTP %s, code %s); uploads stopped", r.status_code, code)
+            raise RuntimeError("ImgBB access forbidden. Contact ImgBB support.")
+        log.warning("ImgBB upload failed: HTTP %s, code %s", r.status_code, code)
+        if r.status_code == 429:
+            raise RuntimeError("ImgBB rate limit reached. Retry after the limit resets.")
+        raise RuntimeError(f"ImgBB HTTP {r.status_code}, code {code}: {msg[:150] or 'Upload failed'}")
 
 
 async def _job(bot, it):
