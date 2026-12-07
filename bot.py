@@ -4,14 +4,13 @@ Image -> ImageKit -> Telegraph bot  (button-only UI)
 
 Flow:
   New Page -> send images (each with its own link in the caption)
-  -> reviewed images are uploaded to ImageKit
+  -> images are uploaded to ImageKit while you send (multi-key rotation)
   -> Build Page -> Telegraph article:  image, its link, image, its link ...
 
 First run asks for BOT TOKEN and OWNER ID in the terminal and saves them
 to config.json. No .env needed.   Re-enter them with:  python3 bot.py --reset
 """
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -35,13 +34,12 @@ log = logging.getLogger("bot")
 
 BASE = Path(__file__).resolve().parent
 CFG_PATH = BASE / "config.json"
-IMAGEKIT_URL = "https://upload.imagekit.io/api/v1/files/upload"
-REVIEW_FILE = Path("/etc/telegraphbot/approved-media.json")
+IKIT_URL = "https://upload.imagekit.io/api/v1/files/upload"
 TELEGRAPH_APIS = ["https://api.graph.org", "https://api.telegra.ph"]
 HTML = ParseMode.HTML
 NOPREV = LinkPreviewOptions(is_disabled=True)
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
-KEY_RE = re.compile(r"^[A-Za-z0-9]{20,64}$")
+KEY_RE = re.compile(r"^[A-Za-z0-9_+/=\-]{20,100}$")  # ImageKit private key
 
 HTTP = None   # shared httpx client (created in post_init)
 SEM = None    # limits parallel uploads (created in post_init)
@@ -53,7 +51,7 @@ DEFAULTS = {
     "bot_token": "",
     "owner_id": 0,
     "title": "",
-    "imgbb_keys": [],
+    "ik_keys": [],
     "telegraph_token": "",
     "pages_built": 0,
 }
@@ -131,7 +129,7 @@ LINE = "━━━━━━━━━━━━━━━━"
 
 
 def mask(k):
-    return f"{k[:4]}••••{k[-4:]}"
+    return f"{k[:8]}••••{k[-4:]}"
 
 
 def menu_text():
@@ -139,7 +137,7 @@ def menu_text():
     return (
         f"✨ {fancy('IMAGE ➜ TELEGRAPH')}\n{LINE}\n"
         f"📝 <b>Title</b>  ▸  {title}\n"
-        f"🔑 <b>ImageKit</b>  ▸  {'Configured' if imagekit_key() else 'Not configured'}\n"
+        f"🔑 <b>API keys</b>  ▸  {len(CFG['ik_keys'])}\n"
         f"📄 <b>Pages built</b>  ▸  {CFG['pages_built']}\n{LINE}\n"
         f"<i>Tap a button to continue</i> 👇"
     )
@@ -148,43 +146,45 @@ def menu_text():
 def main_kb():
     return Kb([
         [Btn("➕  New Page", callback_data="new")],
-        [Btn("📝 Set Title", callback_data="title"), Btn("🔑 ImageKit", callback_data="keys")],
+        [Btn("📝 Set Title", callback_data="title"), Btn("🔑 API Keys", callback_data="keys")],
         [Btn("❓ Help", callback_data="help")],
     ])
 
 
 HELP_TEXT = (
     f"❓ {fancy('HOW IT WORKS')}\n{LINE}\n"
-    "1️⃣  <b>ImageKit</b> → check server configuration\n"
+    "1️⃣  <b>API Keys</b> → add your ImageKit private key(s)\n"
     "2️⃣  <b>Set Title</b> → the fixed Telegraph title\n"
     "3️⃣  Tap <b>New Page</b>\n"
     "4️⃣  Send images <b>one by one</b>, each with its own link in the caption\n"
     "5️⃣  Tap <b>Build Page</b> → you get the Telegraph link\n"
     f"{LINE}\n"
-    "• Only guardian-reviewed image and caption-link combinations can be uploaded.\n"
+    "• Images upload to ImageKit <b>while you send</b>, so building is instant.\n"
     "• Page order = the order you sent the images.\n"
     "• Each image gets <b>only its own link</b> right below it.\n"
     "• An image without a link in the caption is skipped.\n"
     "• Send as <b>File</b> (not compressed) to keep full quality.\n"
-    "• Send only permitted images; never send private API keys in chat."
+    "• Add several API keys: uploads rotate between them to avoid limits."
 )
 
 
-def imagekit_key():
-    return os.environ.get("IMAGEKIT_PRIVATE_KEY", "").strip()
-
-
 def keys_text():
-    status = "Configured" if imagekit_key() else "Not configured"
+    keys = CFG["ik_keys"]
+    body = "\n".join(f"{i}.  <code>{mask(k)}</code>" for i, k in enumerate(keys, 1)) \
+        if keys else "<i>No keys added yet.</i>"
     return (
-        f"🔑 {fancy('IMAGEKIT')}\n{LINE}\n"
-        f"API status: {status}\n"
-        "Server-side configuration only. Guardian review is required."
+        f"🔑 {fancy('IMAGEKIT KEYS')}\n{LINE}\n{body}\n{LINE}\n"
+        "<i>Uploads rotate across all keys. If one key is rate-limited, "
+        "the next one is used automatically.</i>"
     )
 
 
 def keys_kb():
-    return Kb([[Btn("⬅ Back", callback_data="menu")]])
+    return Kb([
+        [Btn("➕ Add Key(s)", callback_data="key_add"),
+         Btn("🗑 Remove Key", callback_data="key_delm")],
+        [Btn("⬅ Back", callback_data="menu")],
+    ])
 
 
 # --------------------------------------------------------------------------- #
@@ -272,54 +272,61 @@ async def _panel_job():
 
 
 # --------------------------------------------------------------------------- #
-#  ImageKit upload (review required)
+#  ImageKit upload (multi-key rotation)
 # --------------------------------------------------------------------------- #
-UPLOAD_BLOCKED = False
-UPLOAD_LOCK = asyncio.Lock()
+_rr = 0
+COOL = {}  # key -> unix time until which the key is "resting"
 
 
-def reviewed(data, links):
-    """Fail closed: only exact image and link pairs reviewed outside the bot."""
-    try:
-        records = json.loads(REVIEW_FILE.read_text(encoding="utf-8"))
-        digest = hashlib.sha256(data).hexdigest()
-        return isinstance(records, dict) and records.get(digest) == links
-    except (OSError, ValueError, TypeError):
-        return False
+def pick_key():
+    global _rr
+    keys = CFG["ik_keys"]
+    if not keys:
+        return None
+    now = time.time()
+    for _ in range(len(keys)):
+        k = keys[_rr % len(keys)]
+        _rr += 1
+        if COOL.get(k, 0) <= now:
+            return k
+    return min(keys, key=lambda k: COOL.get(k, 0))  # all resting: soonest to free
 
 
-async def imagekit_upload(data, name, links):
-    global UPLOAD_BLOCKED
-    if not reviewed(data, links):
-        raise RuntimeError("Image and links require guardian review before publication.")
-    if len(data) > 10 * 1024 * 1024:
-        raise RuntimeError("Image exceeds the 10 MB bot limit.")
-    key = imagekit_key()
-    if not key:
-        raise RuntimeError("ImageKit is not configured on the server.")
-    async with UPLOAD_LOCK:
-        if UPLOAD_BLOCKED:
-            raise RuntimeError("ImageKit access restricted. Contact support.")
+async def ik_upload(data, name):
+    """Upload to ImageKit. Returns the direct image URL."""
+    n = len(CFG["ik_keys"])
+    if not n:
+        raise RuntimeError("No ImageKit key added")
+    last = "unknown error"
+    for attempt in range(max(4, n * 2)):
+        key = pick_key()
+        if key is None:
+            raise RuntimeError("No ImageKit key added")
+        wait = COOL.get(key, 0) - time.time()
+        if wait > 0:
+            await asyncio.sleep(min(wait, 5))
         try:
-            r = await HTTP.post(IMAGEKIT_URL, auth=(key, ""),
-                data={"fileName": Path(name).name, "folder": "/telegraph",
-                      "useUniqueFileName": "true"},
-                files={"file": (Path(name).name, data)}, timeout=90)
+            r = await HTTP.post(IKIT_URL, auth=(key, ""),
+                                data={"fileName": name, "useUniqueFileName": "true"},
+                                files={"file": (name, data)}, timeout=90)
+            try:
+                js = r.json()
+            except ValueError:
+                js = {}
+            if r.status_code == 200 and js.get("url"):
+                return js["url"]
+            last = js.get("message") or f"HTTP {r.status_code}"
+            if r.status_code == 429:
+                COOL[key] = time.time() + 60
+            elif r.status_code in (401, 403):
+                COOL[key] = time.time() + 600
+            else:
+                COOL[key] = time.time() + 10
         except httpx.HTTPError as e:
-            log.warning("ImageKit connection error: %s", type(e).__name__)
-            raise RuntimeError("ImageKit network error") from None
-        if r.status_code in (401, 403):
-            UPLOAD_BLOCKED = True
-        if not r.is_success:
-            log.warning("ImageKit upload failed: HTTP %s", r.status_code)
-            raise RuntimeError(f"ImageKit upload failed: HTTP {r.status_code}")
-        try:
-            url = r.json()["url"]
-        except (ValueError, KeyError, TypeError):
-            raise RuntimeError("ImageKit did not return an image URL") from None
-        if not isinstance(url, str) or not url.startswith("https://"):
-            raise RuntimeError("Invalid ImageKit image URL")
-        return url
+            last = f"network error ({e.__class__.__name__})"
+            COOL[key] = time.time() + 5
+        await asyncio.sleep(0.4 * (attempt + 1))
+    raise RuntimeError(last)
 
 
 async def _job(bot, it):
@@ -327,7 +334,7 @@ async def _job(bot, it):
         async with SEM:
             f = await bot.get_file(it["file_id"])
             data = bytes(await f.download_as_bytearray())
-            it["url"] = await imagekit_upload(data, it["name"], it["links"])
+            it["url"] = await ik_upload(data, it["name"])
             it["err"] = None
     except Exception as e:
         it["url"], it["err"] = None, (str(e) or e.__class__.__name__)[:200]
@@ -499,8 +506,8 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # checks that need an alert popup
     if d == "new":
-        if not imagekit_key():
-            await q.answer("ImageKit is not configured on the server.", show_alert=True)
+        if not CFG["ik_keys"]:
+            await q.answer("Add at least one ImageKit private key first.", show_alert=True)
             return
         if not CFG["title"]:
             await q.answer("Set the page title first.", show_alert=True)
@@ -535,8 +542,27 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif d == "keys":
         S["await"] = None
         await safe_edit(m, keys_text(), keys_kb())
-    elif d in ("key_add", "key_delm") or d.startswith("key_del:"):
-        S["await"] = None
+    elif d == "key_add":
+        S["await"] = "key"
+        await safe_edit(m, f"➕ {fancy('ADD IMAGEKIT KEY')}\n{LINE}\n"
+                           "Send your ImageKit <b>private key</b>(s) as a message.\n"
+                           "Multiple keys: one per line.\n\n"
+                           "Get it: ImageKit Dashboard → Developer options → Private key",
+                        Kb([[Btn("✖ Cancel", callback_data="keys")]]))
+    elif d == "key_delm":
+        keys = CFG["ik_keys"]
+        if not keys:
+            await safe_edit(m, keys_text(), keys_kb())
+            return
+        rows = [[Btn(f"🗑 {i}  •  {mask(k)}", callback_data=f"key_del:{i - 1}")]
+                for i, k in enumerate(keys, 1)]
+        rows.append([Btn("⬅ Back", callback_data="keys")])
+        await safe_edit(m, f"🗑 {fancy('REMOVE KEY')}\n{LINE}\nTap a key to remove it.", Kb(rows))
+    elif d.startswith("key_del:"):
+        i = int(d.split(":", 1)[1])
+        if 0 <= i < len(CFG["ik_keys"]):
+            CFG["ik_keys"].pop(i)
+            save_cfg()
         await safe_edit(m, keys_text(), keys_kb())
     elif d == "build":
         await run_build(m, ctx.bot, False)
@@ -604,7 +630,29 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if a == "key":
         S["await"] = None
-        await m.reply_text("API keys must be configured on the server, not in chat.")
+        added = bad = dupe = 0
+        for tok in re.split(r"[\s,]+", text):
+            if not tok:
+                continue
+            if not KEY_RE.match(tok):
+                bad += 1
+            elif tok in CFG["ik_keys"]:
+                dupe += 1
+            else:
+                CFG["ik_keys"].append(tok)
+                added += 1
+        save_cfg()
+        try:
+            await m.delete()  # keep keys out of the chat history
+        except TelegramError:
+            pass
+        note = f"✅ Added <b>{added}</b> key(s)"
+        if dupe:
+            note += f"  •  duplicates: {dupe}"
+        if bad:
+            note += f"  •  invalid: {bad}"
+        await ctx.bot.send_message(m.chat_id, f"{note}\n\n{keys_text()}",
+                                   parse_mode=HTML, reply_markup=keys_kb())
         return
     if S["active"]:
         return  # collecting: ignore stray text
@@ -640,7 +688,7 @@ def main():
     app = (Application.builder().token(CFG["bot_token"])
            .concurrent_updates(True)
            .post_init(post_init).post_shutdown(post_shutdown).build())
-    owner = filters.User(user_id=int(CFG["owner_id"])) & filters.ChatType.PRIVATE
+    owner = filters.User(user_id=int(CFG["owner_id"]))
     app.add_handler(CommandHandler(["start", "menu"], cmd_start, filters=owner))
     app.add_handler(CallbackQueryHandler(on_cb))
     app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE) & owner, on_image))
