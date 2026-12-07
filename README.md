@@ -1,36 +1,21 @@
 # Image to Telegraph Bot
 
-Send images with a link in the caption. The bot uploads each image to ImgBB
-and builds a Telegraph page: image, its link, next image, its link...
+An owner-only Telegram bot for creating Telegraph pages with guardian-reviewed images and caption links, hosted on ImageKit.
 
-Everything is controlled with buttons. Only the owner can use the bot.
+## Deployment
 
-## Deploy on a VPS
+Existing VPS installations can pull the latest commit and restart their service. The existing bot token, owner ID and title are preserved.
 
-```bash
-git clone <your-repo-url>
-cd <repo-folder>
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-python3 bot.py
-```
+A parent or guardian must supervise the ImageKit account and configure its private API key as the server-side environment variable `IMAGEKIT_PRIVATE_KEY`. Never send this key through Telegram or commit it to GitHub.
 
-On the first start the bot asks for the **BOT TOKEN** and **OWNER ID** and
-saves them to `config.json` (not uploaded to GitHub). No `.env` needed.
+Publication is disabled for unreviewed content. A guardian must maintain the server-side approved-media list at `/etc/telegraphbot/approved-media.json`, reviewing each image and all associated destination links. A missing or invalid review list causes uploads to be rejected. The bot cannot add approvals.
 
-Run it in the background after the first setup:
+## Usage
 
-```bash
-nohup python3 bot.py > bot.log 2>&1 &
-```
+1. Open the bot using /start in a private chat.
+2. Check ImageKit configuration using the ImageKit button.
+3. Set the page title and select New Page.
+4. Submit reviewed images with their reviewed caption links.
+5. Select Build Page.
 
-To enter a new token or owner ID later: `python3 bot.py --reset`
-
-## Use
-
-1. Open the bot, send `/start`
-2. **API Keys**: add one or more ImgBB keys (https://api.imgbb.com)
-3. **Set Title**: the fixed Telegraph title
-4. **New Page**: send images, each with its own link in the caption
-5. **Build Page**: you get the Telegraph link
+Only permitted, non-explicit images and links may be published. ImageKit access restrictions are respected. Existing ImgBB credentials are no longer used.
